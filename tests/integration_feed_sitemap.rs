@@ -1,7 +1,82 @@
-//! Unit tests for XML parsing helpers used in feed/sitemap validation.
+//! Sitemap build regression tests and XML parsing helpers.
 //!
 //! The actual integration tests (which build real sites) have been moved to
 //! integration_tests/tests/integration_feed_sitemap.rs.
+
+#[test]
+fn sitemap_lists_html_pages_and_eligible_static_files() {
+    use std::{fs, process::Command};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path();
+    let dest = source.join("_site");
+    fs::write(
+        source.join("_config.yml"),
+        r#"url: https://example.com
+baseurl: /docs/
+collections:
+  notes:
+    output: false
+defaults:
+  - scope: { path: "files/sample.pdf" }
+    values: { sitemap: false }
+"#,
+    )
+    .unwrap();
+    for (path, content) in [
+        ("index.html", "Home"),
+        ("guide/en/index.html", "Guide"),
+        ("guide/en/design.html", "Design"),
+        ("guide/404.html", "Missing"),
+        ("guide/help.htm", "Help"),
+        ("guide/info.xhtml", "Info"),
+        ("files/reference & notes.pdf", "%PDF-1.4"),
+        ("files/sample.pdf", "%PDF-1.4"),
+        ("files/upper.PDF", "%PDF-1.4"),
+        ("files/icon.png", "image"),
+        ("main.scss", "---\n---\nbody { color: red; }"),
+        ("data.json", "---\n---\n{}"),
+        ("404.html", "---\n---\nMissing"),
+        ("about.md", "---\npermalink: /about/\n---\nAbout"),
+        ("hidden.md", "---\nsitemap: false\n---\nHidden"),
+        ("_notes/private.md", "---\ntitle: Private\n---\nNote"),
+    ] {
+        let file = source.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rustkyll"))
+        .arg("build")
+        .arg("--source")
+        .arg(source)
+        .arg("--destination")
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "Build failed: {output:?}");
+    for path in [
+        "main.css",
+        "files/sample.pdf",
+        "files/reference & notes.pdf",
+        "guide/en/index.html",
+    ] {
+        assert!(dest.join(path).is_file(), "Missing build output {path}");
+    }
+    let xml = fs::read_to_string(dest.join("sitemap.xml")).unwrap();
+    assert_eq!(
+        extract_elements(&xml, "loc"),
+        [
+            "https://example.com/docs/",
+            "https://example.com/docs/about/",
+            "https://example.com/docs/files/reference%20&amp;%20notes.pdf",
+            "https://example.com/docs/guide/en/",
+            "https://example.com/docs/guide/en/design.html",
+            "https://example.com/docs/guide/help.htm",
+            "https://example.com/docs/guide/info.xhtml",
+        ]
+    );
+}
 
 // ============================================================================
 // XML parsing helpers

@@ -1,16 +1,16 @@
 //! Sitemap XML generation.
 //!
-//! Generates a standard `sitemap.xml` listing all pages and collection items
-//! with their full URLs. This is the programmatic equivalent of the Jekyll
-//! sitemap template found in a typical Jekyll site's `sitemap.xml`.
+//! Generates `sitemap.xml` from HTML pages, collection items and eligible static files.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::collection::{CollectionItem, Page};
 use crate::config::SiteConfig;
 use crate::frontmatter::FrontMatter;
+use crate::template::filters::relative_url::encode_url_path;
 
 /// A single entry in the sitemap.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,8 +24,8 @@ pub struct SitemapEntry {
 /// The `base_url` is the site URL (e.g. `https://example.com`) and is
 /// prepended to each item's relative URL.
 ///
-/// The root URL (`base_url + "/"`) is always first. All remaining entries
-/// are sorted lexicographically by their final absolute location.
+/// Locations include the configured baseurl and are sorted lexicographically
+/// with the site root first unless the index opts out.
 ///
 /// Mirrors `jekyll-sitemap`'s exclusions:
 /// - Documents in collections configured with `output: false` are omitted
@@ -38,26 +38,40 @@ pub fn collect_entries(
     pages: &[Page],
     config: &SiteConfig,
 ) -> Vec<SitemapEntry> {
-    let base = base_url.trim_end_matches('/');
-    let mut entries = Vec::new();
+    collect_entries_with_static_files(base_url, collections, pages, &[], config)
+}
 
-    // Root URL is always first
-    entries.push(SitemapEntry {
-        loc: format!("{}/", base),
-    });
+fn collect_entries_with_static_files(
+    base_url: &str,
+    collections: &[(String, Vec<CollectionItem>)],
+    pages: &[Page],
+    static_files: &[PathBuf],
+    config: &SiteConfig,
+) -> Vec<SitemapEntry> {
+    let mut base = base_url.trim_end_matches('/').to_owned();
+    let prefix = config.baseurl.trim_matches('/');
+    if !prefix.is_empty() {
+        base.push('/');
+        base.push_str(&encode_url_path(prefix));
+    }
 
-    // Standalone pages (excluding index which is already the root)
+    // Normalize before deduplication so /guide/ and /guide/index.html agree.
+    let mut locations = BTreeSet::new();
+    let mut add = |url: &str| {
+        let url = url.trim_start_matches('/');
+        let path = url
+            .strip_suffix("index.html")
+            .filter(|dir| dir.is_empty() || dir.ends_with('/'))
+            .unwrap_or(url);
+        locations.insert(format!("{base}/{path}"));
+    };
+
+    let mut has_index = false;
     for page in pages {
-        let url = &page.url;
-        if url == "/" || url == "/index.html" {
-            continue;
+        has_index |= matches!(page.url.as_str(), "/" | "/index.html");
+        if is_html_page(page) && page.url != "/404.html" && !is_sitemap_false(&page.front_matter) {
+            add(&page.url);
         }
-        if is_sitemap_false(&page.front_matter) {
-            continue;
-        }
-        entries.push(SitemapEntry {
-            loc: format!("{}{}", base, url),
-        });
     }
 
     // Collection items
@@ -74,15 +88,50 @@ pub fn collect_entries(
             if is_sitemap_false(&item.front_matter) {
                 continue;
             }
-            entries.push(SitemapEntry {
-                loc: format!("{}{}", base, item.url),
-            });
+            add(&item.url);
         }
     }
 
-    entries[1..].sort_by(|left, right| left.loc.cmp(&right.loc));
+    // jekyll-sitemap checks static files by extension and basename, and
+    // applies untyped front matter defaults to their source-relative paths.
+    for file in static_files {
+        if !matches!(
+            file.extension().and_then(|s| s.to_str()),
+            Some("html" | "htm" | "xhtml" | "pdf")
+        ) || file.file_name().is_some_and(|name| name == "404.html")
+        {
+            continue;
+        }
+        let path = file.to_string_lossy().replace('\\', "/");
+        has_index |= path == "index.html";
+        if !is_sitemap_false(&config.defaults_for("", &path)) {
+            add(&encode_url_path(&path));
+        }
+    }
 
-    entries
+    // Preserve the default root for sites without an index.
+    if !has_index {
+        add("/");
+    }
+    locations
+        .into_iter()
+        .map(|loc| SitemapEntry { loc })
+        .collect()
+}
+
+/// Jekyll uses the permalink extension when present, otherwise the converter's output.
+fn is_html_page(page: &Page) -> bool {
+    if !page.url.ends_with('/') {
+        if let Some(ext) = Path::new(&page.url).extension().and_then(|s| s.to_str()) {
+            return matches!(ext, "html" | "htm" | "xhtml");
+        }
+    }
+    matches!(
+        Path::new(&page.source_path)
+            .extension()
+            .and_then(|s| s.to_str()),
+        None | Some("md" | "html" | "htm" | "xhtml")
+    )
 }
 
 /// Returns true if the front matter has `sitemap: false`.
@@ -136,9 +185,8 @@ pub fn render_xml(entries: &[SitemapEntry]) -> String {
 /// Generate sitemap.xml and write it to `output_dir/sitemap.xml`.
 ///
 /// Backwards-compatible wrapper that applies no site-config-based exclusions
-/// (all collections treated as `output: true`). Prefer
-/// [`generate_sitemap_with_config`] for the real build path so that
-/// `output: false` collections are excluded.
+/// (all collections treated as `output: true`). The build uses
+/// [`generate_sitemap_with_static_files`] to include static files and exclusions.
 ///
 /// # Errors
 ///
@@ -174,7 +222,24 @@ pub fn generate_sitemap_with_config(
     config: &SiteConfig,
     output_dir: &Path,
 ) -> Result<usize, std::io::Error> {
-    let entries = collect_entries(base_url, collections, pages, config);
+    generate_sitemap_with_static_files(base_url, collections, pages, &[], config, output_dir)
+}
+
+/// Generate the sitemap using the build's existing static file inventory.
+///
+/// # Errors
+///
+/// Returns an I/O error if the output directory or sitemap cannot be written.
+pub fn generate_sitemap_with_static_files(
+    base_url: &str,
+    collections: &[(String, Vec<CollectionItem>)],
+    pages: &[Page],
+    static_files: &[PathBuf],
+    config: &SiteConfig,
+    output_dir: &Path,
+) -> Result<usize, std::io::Error> {
+    let entries =
+        collect_entries_with_static_files(base_url, collections, pages, static_files, config);
     let xml = render_xml(&entries);
 
     fs::create_dir_all(output_dir)?;
@@ -266,6 +331,47 @@ mod tests {
         assert_eq!(entries.len(), 3); // root + 2 pages
         assert_eq!(entries[1].loc, "https://example.com/books.html");
         assert_eq!(entries[2].loc, "https://example.com/events.html");
+    }
+
+    #[test]
+    fn test_collect_entries_normalizes_indexes_and_deduplicates_across_sources() {
+        let pages = vec![
+            make_page("guide", "/guide/"),
+            make_page("help", "/help/index.html"),
+            make_page("other", "/other"),
+        ];
+        let docs = vec![
+            make_collection_item("guide", "/guide/index.html", "docs"),
+            make_collection_item("data", "/data.json", "docs"),
+        ];
+        let config = SiteConfig {
+            baseurl: "/project".to_string(),
+            ..SiteConfig::default()
+        };
+        let entries = collect_entries(
+            "https://example.com",
+            &[("docs".to_string(), docs)],
+            &pages,
+            &config,
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.loc.as_str()).collect::<Vec<_>>(),
+            [
+                "https://example.com/project/",
+                "https://example.com/project/data.json",
+                "https://example.com/project/guide/",
+                "https://example.com/project/help/",
+                "https://example.com/project/other",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_index_opt_out_is_not_replaced_by_the_default_root() {
+        let mut index = make_page("index", "/");
+        index.front_matter = front_matter_sitemap_false();
+        let entries = collect_entries("https://example.com", &[], &[index], &SiteConfig::default());
+        assert!(entries.is_empty());
     }
 
     #[test]
