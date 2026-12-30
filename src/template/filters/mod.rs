@@ -70,6 +70,7 @@ pub use sample::Sample;
 pub use size::Size;
 pub use slice::Slice;
 pub use sort::Sort;
+pub(crate) use strip_html::strip_html_jekyll;
 pub use strip_html::StripHtml;
 pub use strip_index::StripIndex;
 pub use truncatewords::Truncatewords;

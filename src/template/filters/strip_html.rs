@@ -46,7 +46,7 @@ impl Filter for StripHtmlFilter {
 /// (e.g., `content | strip_html | strip_newlines`). Templates that use
 /// `content | strip_html | jsonify` (like podcast JSON-LD) expect the trailing
 /// newline to be preserved and encoded as `\n` in the JSON string.
-fn strip_html_jekyll(input: &str) -> String {
+pub(crate) fn strip_html_jekyll(input: &str) -> String {
     use regex::Regex;
 
     // Use thread_local to avoid recompiling regexes on every call

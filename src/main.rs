@@ -1364,12 +1364,13 @@ fn build_site(
     // 14. Generate feed.xml (from posts)
     progress.phase("Generating feed...");
     if let Some((_, posts_vec)) = collections_vec.iter().find(|(name, _)| name == "posts") {
-        feed::write_atom_feed_at(
+        feed::write_atom_feed_with_authors_at(
             posts_vec,
             &config,
             &FeedOptions::default(),
             destination,
             &build_time,
+            data_tree.get("authors"),
         )?;
         progress.phase_done(&format!("Generating feed... {} posts", posts_vec.len()));
     } else {

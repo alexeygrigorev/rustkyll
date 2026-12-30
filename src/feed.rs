@@ -6,8 +6,11 @@
 use std::fs;
 use std::path::Path;
 
-use crate::collection::CollectionItem;
+use serde_yaml::Value;
+
+use crate::collection::{extract_categories, extract_tags, CollectionItem};
 use crate::config::SiteConfig;
+use crate::template::filters::strip_html_jekyll;
 
 /// Maximum number of posts to include in the feed.
 /// Jekyll's `jekyll-feed` plugin defaults to 10.
@@ -58,6 +61,16 @@ pub fn generate_atom_feed_at(
     config: &SiteConfig,
     options: &FeedOptions,
     build_time: &crate::build_time::BuildTime,
+) -> String {
+    generate_atom_feed_with_authors(posts, config, options, build_time, None)
+}
+
+fn generate_atom_feed_with_authors(
+    posts: &[CollectionItem],
+    config: &SiteConfig,
+    options: &FeedOptions,
+    build_time: &crate::build_time::BuildTime,
+    authors: Option<&Value>,
 ) -> String {
     // Filter posts with dates and sort by date descending
     let mut dated_posts: Vec<&CollectionItem> = posts.iter().filter(|p| p.date.is_some()).collect();
@@ -110,7 +123,7 @@ pub fn generate_atom_feed_at(
     }
 
     for post in &dated_posts {
-        write_entry(&mut xml, post, config);
+        write_entry(&mut xml, post, config, authors);
     }
 
     xml.push_str("</feed>\n");
@@ -135,7 +148,12 @@ fn get_site_description(config: &SiteConfig) -> Option<String> {
 }
 
 /// Write a single Atom entry for a blog post.
-fn write_entry(xml: &mut String, post: &CollectionItem, config: &SiteConfig) {
+fn write_entry(
+    xml: &mut String,
+    post: &CollectionItem,
+    config: &SiteConfig,
+    authors: Option<&Value>,
+) {
     let site_url = &config.url;
     let post_url = format!("{site_url}{}", post.url);
     let date = post.date.as_deref().unwrap_or("");
@@ -151,16 +169,6 @@ fn write_entry(xml: &mut String, post: &CollectionItem, config: &SiteConfig) {
         .and_then(|v| v.as_str())
         .unwrap_or(&post.slug);
     let title_escaped = xml_escape(title);
-
-    // Author from front matter (first author if it's a sequence)
-    let author = extract_author(post);
-
-    // Summary/description from front matter
-    let description = post
-        .front_matter
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
 
     xml.push_str("  <entry>\n");
     xml.push_str(&format!(
@@ -186,40 +194,78 @@ fn write_entry(xml: &mut String, post: &CollectionItem, config: &SiteConfig) {
         ));
     }
 
-    if let Some(ref desc) = description {
-        xml.push_str(&format!(
-            "    <summary type=\"html\">{}</summary>\n",
-            xml_escape(desc)
-        ));
+    write_author(xml, post, config, authors);
+
+    // jekyll-feed prefers a singular category and appends tags as Atom categories.
+    let fm = &post.front_matter;
+    let categories = match fm.get("category").and_then(Value::as_str) {
+        Some(category) => vec![category.to_owned()],
+        None => extract_categories(fm),
+    };
+    for term in categories.into_iter().chain(extract_tags(fm)) {
+        xml.push_str(&format!("    <category term=\"{}\"/>\n", xml_escape(&term)));
     }
 
-    if let Some(ref author_name) = author {
-        xml.push_str("    <author>\n");
-        xml.push_str(&format!("      <name>{}</name>\n", xml_escape(author_name)));
-        xml.push_str("    </author>\n");
+    // An explicit excerpt (even an empty one) overrides the generated excerpt.
+    let summary = fm
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fm.get("excerpt").and_then(Value::as_str))
+        .or(post.excerpt_html.as_deref())
+        .or(post.excerpt.as_deref());
+    if let Some(text) = summary.filter(|s| !s.is_empty()) {
+        let text = strip_html_jekyll(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        xml.push_str(&format!(
+            "    <summary type=\"html\">{}</summary>\n",
+            xml_escape(&text)
+        ));
     }
 
     xml.push_str("  </entry>\n");
 }
 
-/// Extract the first author name from a post's front matter.
-///
-/// Handles both a single string `author: "name"` and a sequence
-/// `authors: ["name1", "name2"]`.
-fn extract_author(post: &CollectionItem) -> Option<String> {
-    // Try `author` field first (string)
-    if let Some(author) = post.front_matter.get("author").and_then(|v| v.as_str()) {
-        return Some(author.to_string());
-    }
+/// Resolve post.author, post.authors[0], or site.author through site.data.authors.
+fn write_author(
+    xml: &mut String,
+    post: &CollectionItem,
+    config: &SiteConfig,
+    authors: Option<&Value>,
+) {
+    let fm = &post.front_matter;
+    let usable = |v: &&Value| v.as_str().is_some_and(|s| !s.is_empty()) || v.is_mapping();
+    let author = fm
+        .get("author")
+        .filter(usable)
+        .or_else(|| fm.get("authors")?.get(0).filter(usable))
+        .or_else(|| config.extras.get("author"))
+        .unwrap_or(&Value::Null);
+    let author = author
+        .as_str()
+        .and_then(|key| authors?.get(key))
+        .unwrap_or(author);
+    let name = author
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| author.as_str())
+        .unwrap_or_default();
 
-    // Try `authors` field (sequence)
-    if let Some(serde_yaml::Value::Sequence(authors)) = post.front_matter.get("authors") {
-        if let Some(first) = authors.first().and_then(|v| v.as_str()) {
-            return Some(first.to_string());
+    // jekyll-feed emits a name even when no author was configured.
+    xml.push_str("    <author>\n");
+    xml.push_str(&format!("      <name>{}</name>\n", xml_escape(name)));
+    for field in ["email", "uri"] {
+        if let Some(value) = author
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            xml.push_str(&format!("      <{field}>{}</{field}>\n", xml_escape(value)));
         }
     }
-
-    None
+    xml.push_str("    </author>\n");
 }
 
 /// Format a date string to RFC 3339 / Atom format, preserving original timezone.
@@ -301,7 +347,19 @@ pub fn write_atom_feed_at(
     output_dir: &Path,
     build_time: &crate::build_time::BuildTime,
 ) -> Result<(), FeedError> {
-    let xml = generate_atom_feed_at(posts, config, options, build_time);
+    write_atom_feed_with_authors_at(posts, config, options, output_dir, build_time, None)
+}
+
+/// Write the feed with optional author records from `site.data.authors`.
+pub fn write_atom_feed_with_authors_at(
+    posts: &[CollectionItem],
+    config: &SiteConfig,
+    options: &FeedOptions,
+    output_dir: &Path,
+    build_time: &crate::build_time::BuildTime,
+    authors: Option<&Value>,
+) -> Result<(), FeedError> {
+    let xml = generate_atom_feed_with_authors(posts, config, options, build_time, authors);
     let feed_path = output_dir.join("feed.xml");
 
     if let Some(parent) = feed_path.parent() {
@@ -597,6 +655,96 @@ mod tests {
         )];
         let xml = generate_atom_feed(&posts, &config, &FeedOptions::default());
         assert!(xml.contains("<name>bob</name>"));
+    }
+
+    #[test]
+    fn entry_uses_site_author_tags_and_explicit_excerpt() {
+        let mut config = test_config();
+        config.extras.insert(
+            "author".into(),
+            serde_yaml::from_str("name: 'A & B'\nuri: 'https://example.com/?a=1&b=2'").unwrap(),
+        );
+        let mut post = make_post("one", "One", "2024-01-01", "Body", None, vec![]);
+        post.front_matter.insert(
+            "tags".into(),
+            serde_yaml::from_str(r#"['R&D', 'A "quote" <here>']"#).unwrap(),
+        );
+        post.front_matter
+            .insert("excerpt".into(), "<b>Short</b>  &\n sweet ]]>".into());
+        post.excerpt_html = Some("<p>Body</p>".into());
+
+        let xml = generate_atom_feed(&[post], &config, &FeedOptions::default());
+        assert!(xml.contains("<name>A &amp; B</name>"));
+        assert!(xml.contains("<uri>https://example.com/?a=1&amp;b=2</uri>"));
+        assert!(xml.contains(r#"<category term="R&amp;D"/>"#));
+        assert!(xml.contains(r#"<category term="A &quot;quote&quot; &lt;here&gt;"/>"#));
+        assert!(xml.contains(r#"<summary type="html">Short &amp; sweet ]]&gt;</summary>"#));
+    }
+
+    #[test]
+    fn entry_metadata_respects_precedence_and_stays_with_its_post() {
+        let mut first = make_post("one", "One", "2024-01-02", "Body", None, vec![]);
+        first.front_matter = serde_yaml::from_str(
+            "author: {name: Jo, email: jo@example.org}
+authors: [other]
+category: Some News
+categories: [ignored]
+tags: a b
+description: '<i>Preview</i>'
+excerpt: ignored",
+        )
+        .unwrap();
+        let mut second = make_post("two", "Two", "2024-01-01", "Body", Some(""), vec![]);
+        second
+            .front_matter
+            .insert("categories".into(), "x y".into());
+        second.excerpt_html = Some("<p>Rendered <strong>excerpt</strong></p>".into());
+
+        let xml = generate_atom_feed(&[first, second], &test_config(), &FeedOptions::default());
+        let entries: Vec<_> = xml.split("<entry>").skip(1).collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains("<name>Jo</name>"));
+        assert!(entries[0].contains("<email>jo@example.org</email>"));
+        assert!(entries[0].contains(r#"<summary type="html">Preview</summary>"#));
+        assert!(entries[1].contains("<name></name>"));
+        assert!(entries[1].contains(r#"<summary type="html">Rendered excerpt</summary>"#));
+        for (entry, expected) in entries
+            .iter()
+            .zip([&["Some News", "a", "b"][..], &["x", "y"]])
+        {
+            let terms: Vec<_> = entry
+                .split(r#"<category term=""#)
+                .skip(1)
+                .map(|s| s.split('"').next().unwrap())
+                .collect();
+            assert_eq!(terms, expected);
+        }
+    }
+
+    #[test]
+    fn entry_resolves_first_author_in_site_data() {
+        let post = make_post(
+            "one",
+            "One",
+            "2024-01-01",
+            "Body",
+            None,
+            vec!["guest", "other"],
+        );
+        let authors = serde_yaml::from_str("guest: {name: 'Guest & Co'}").unwrap();
+        let mut xml = String::new();
+        write_author(&mut xml, &post, &test_config(), Some(&authors));
+        assert!(xml.contains("<name>Guest &amp; Co</name>"));
+    }
+
+    #[test]
+    fn entry_with_empty_excerpt_omits_summary_and_missing_categories() {
+        let mut post = make_post("one", "One", "2024-01-01", "Body", Some(""), vec![]);
+        post.front_matter.insert("excerpt".into(), "".into());
+        post.excerpt_html = Some("<p>Body</p>".into());
+        let xml = generate_atom_feed(&[post], &test_config(), &FeedOptions::default());
+        assert!(!xml.contains("<summary"));
+        assert!(!xml.contains("<category"));
     }
 
     // ========================================================================
