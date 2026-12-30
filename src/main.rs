@@ -1351,10 +1351,11 @@ fn build_site(
 
     // Build collections_vec by iterating the HashMap directly (avoid extra collect)
     let collections_vec: Vec<(String, Vec<CollectionItem>)> = collections.into_iter().collect();
-    let sitemap_count = sitemap::generate_sitemap_with_config(
+    let sitemap_count = sitemap::generate_sitemap_with_static_files(
         &config.url,
         &collections_vec,
         &pages,
+        &static_file_paths,
         &config,
         destination,
     )?;
