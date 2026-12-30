@@ -901,6 +901,7 @@ impl TemplateEngine {
             .filter(filters::Markdownify)
             .filter(filters::NewlineToBr)
             .filter(filters::RelativeUrl)
+            .filter(filters::post_url::PostUrl)
             .filter(filters::AbsoluteUrl)
             // Missing filters (Issue 30)
             .filter(filters::NumberOfWords)
@@ -1440,10 +1441,7 @@ fn preprocess_capture_tags(template: &str) -> String {
 ///
 /// Handles:
 /// - `{% link _pages/file.md %}` -> approximate URL (e.g., `/pages/file.html`)
-/// - `{% post_url 2022-01-01-title %}` -> approximate URL (e.g., `/posts/title`)
-///
-/// These are best-effort transformations. The exact URL depends on the site's
-/// permalink configuration, but the approximation is sufficient for most cases.
+/// - `{% post_url 2022-01-01-title %}` -> lookup in site.posts at render time
 fn preprocess_jekyll_tags(template: &str) -> String {
     let config = crate::collection::LinkTagConfig::from_globals();
     preprocess_jekyll_tags_with_config(template, &config)
@@ -1543,21 +1541,14 @@ fn preprocess_jekyll_tags_with_config(
                 .strip_prefix("post_url")
                 .filter(|rest| rest.starts_with(char::is_whitespace))
             {
-                // {% post_url 2022-01-01-title %} -> /2022/01/01/title/
+                // Quote the source name so Liquid treats paths and dates as literals.
                 let slug = slug.trim();
-                // Parse YYYY-MM-DD-title format
-                if slug.len() > 10
-                    && slug.chars().nth(4) == Some('-')
-                    && slug.chars().nth(7) == Some('-')
-                {
-                    let year = &slug[0..4];
-                    let month = &slug[5..7];
-                    let day = &slug[8..10];
-                    let title = &slug[11..];
-                    result.push_str(&format!("/{}/{}/{}/{}/", year, month, day, title));
+                if let Some(quote) = ['"', '\''].into_iter().find(|&q| !slug.contains(q)) {
+                    result.push_str(&format!(
+                        "{{{{ {quote}{slug}{quote} | rustkyll_post_url }}}}"
+                    ));
                 } else {
-                    // Fallback: just use slug as path
-                    result.push_str(&format!("/{}", slug));
+                    result.push_str(&filters::post_url::fallback_url(slug));
                 }
             } else if let Some(args) = trimmed
                 .strip_prefix("gist")
@@ -4458,9 +4449,11 @@ title: "Test Book"
     }
 
     #[test]
-    fn test_post_url_tag_preprocessing() {
-        // post_url should produce URL with trailing slash matching Jekyll's permalink
-        let result = preprocess_jekyll_tags("{% post_url 2022-09-07-homebrew-3.6.0 %}");
+    fn test_post_url_missing_post_fallback() {
+        let engine = TemplateEngine::new().unwrap();
+        let result = engine
+            .parse_and_render("{% post_url 2022-09-07-homebrew-3.6.0 %}", &Object::new())
+            .unwrap();
         assert_eq!(result, "/2022/09/07/homebrew-3.6.0/");
     }
 
