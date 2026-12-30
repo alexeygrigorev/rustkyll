@@ -4,6 +4,48 @@ use std::sync::Mutex;
 
 use pulldown_cmark::{html, Event, Options, Parser};
 
+static HEADER_LINKS: AtomicBool = AtomicBool::new(false);
+const HEADER_LINK_MARKER: &str = "<!--rustkyll-header-link-->";
+
+/// Set the site's boolean `kramdown.header_links` before converting any Markdown.
+pub fn set_header_links(enabled: bool) {
+    HEADER_LINKS.store(enabled, Ordering::Relaxed);
+}
+
+/// Resolve only Markdown heading events, after slug de-duplication and block
+/// attributes have determined the final ID. Raw HTML headings have no marker.
+fn resolve_header_links(html: String) -> String {
+    if !HEADER_LINKS.load(Ordering::Relaxed) || !html.contains(HEADER_LINK_MARKER) {
+        return html;
+    }
+    let mut result = String::with_capacity(html.len());
+    let mut remaining = html.as_str();
+    while let Some((before, after)) = remaining.split_once(HEADER_LINK_MARKER) {
+        result.push_str(before);
+        remaining = after;
+        let Some((_, tag)) = before.rsplit_once('<') else {
+            continue;
+        };
+        let Some((id, _)) = tag
+            .split_once(" id=\"")
+            .and_then(|(_, s)| s.split_once('"'))
+        else {
+            continue;
+        };
+        let body = after.split_once("</h").map_or(after, |(body, _)| body);
+        // Keep authored links as siblings and avoid duplicating a self-link.
+        let has_link = body.split("<a ").skip(1).any(|link| {
+            let attrs = link.split('>').next().unwrap_or_default();
+            attrs.contains(&format!("href=\"#{id}\"")) || attrs.contains(&format!("href='#{id}'"))
+        });
+        if !id.is_empty() && !has_link {
+            result.push_str(&format!(r##"<a href="#{id}"></a>"##));
+        }
+    }
+    result.push_str(remaining);
+    result
+}
+
 /// Global permalink pattern for posts. Used by `{% link _posts/... %}` tag
 /// preprocessing to generate correct URLs. Defaults to `/:categories/:year/:month/:day/:title.html`.
 static POST_PERMALINK_PATTERN: Mutex<String> = Mutex::new(String::new());
@@ -434,8 +476,14 @@ fn add_inline_code_class_to_events_impl<'a>(
     hardbreaks: bool,
 ) -> Vec<Event<'a>> {
     let mut events = Vec::new();
+    let header_links = add_code_classes && HEADER_LINKS.load(Ordering::Relaxed);
     for (event, range) in parser {
         match event {
+            Event::Start(pulldown_cmark::Tag::Heading { .. }) if header_links => {
+                events.push(event);
+                // An HTML comment contributes no text to the slug or TOC.
+                events.push(Event::InlineHtml(HEADER_LINK_MARKER.into()));
+            }
             Event::Code(text) if add_code_classes => {
                 // Emit raw HTML instead of the Code event so that push_html
                 // produces <code class="...">text</code> rather than bare <code>.
@@ -869,7 +917,7 @@ pub fn markdown_to_html(markdown: &str) -> String {
     let html_output = convert_pipe_markers_to_tables(&html_output);
 
     // Apply kramdown compatibility post-processing
-    let html_output = crate::kramdown::postprocess(&html_output);
+    let html_output = resolve_header_links(crate::kramdown::postprocess(&html_output));
 
     // Issue 535: Convert pulldown-cmark task list HTML to Jekyll/kramdown-style HTML.
     // Must run after postprocess which adds list indentation.
@@ -1173,6 +1221,7 @@ fn markdown_to_html_with_options_impl(
     // Issue 297: Use add_code_classes as kramdown mode indicator.
     // When true (kramdown), indent list items. When false (CommonMarkGhPages), do not.
     let html_output = crate::kramdown::postprocess_with_options(&html_output, add_code_classes);
+    let html_output = resolve_header_links(html_output);
     // Issue 535: Convert pulldown-cmark task list HTML to Jekyll/kramdown-style HTML.
     // Must run after postprocess which adds list indentation.
     let html_output = convert_tasklist_to_kramdown(&html_output);
@@ -1474,6 +1523,7 @@ pub fn markdown_to_html_for_filter_with_config(
     let indent_lists = config.indent_lists;
     let html_output =
         crate::kramdown::postprocess_for_filter_with_options(&html_output, indent_lists);
+    let html_output = resolve_header_links(html_output);
 
     // Issue 535: Convert pulldown-cmark task list HTML to Jekyll/kramdown-style HTML.
     // Must run after postprocess which adds list indentation.

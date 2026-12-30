@@ -320,6 +320,21 @@ fn build_site(
     }
     summary.timing.config = phase_start.elapsed();
 
+    // Collection loading converts Markdown before the layout engine is created.
+    let is_kramdown = config
+        .extras
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .map(|m| m.eq_ignore_ascii_case("kramdown"))
+        .unwrap_or(true); // kramdown is Jekyll's default
+    let header_links = config
+        .extras
+        .get("kramdown")
+        .and_then(|k| k.get("header_links"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    rustkyll::frontmatter::set_header_links(is_kramdown && header_links);
+
     // Issue 601: Build the extension registry (opt-in via `extensions:` in
     // _config.yml) and, when the `wikilinks` extension is enabled, protect the
     // interior `|` of `[[target|label]]` spans from GFM table detection during
@@ -660,12 +675,6 @@ fn build_site(
     // Issue 216: Set markdown processor mode based on config.
     // When the site uses a non-kramdown markdown processor (e.g., CommonMarkGhPages),
     // disable the kramdown-specific inline code class behavior.
-    let is_kramdown = config
-        .extras
-        .get("markdown")
-        .and_then(|v| v.as_str())
-        .map(|m| m.eq_ignore_ascii_case("kramdown"))
-        .unwrap_or(true); // kramdown is Jekyll's default
     layout_engine.set_kramdown_code_classes(is_kramdown);
 
     // Issue 314: Set markdownify filter list indentation mode.
