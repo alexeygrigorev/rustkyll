@@ -22,6 +22,78 @@ fn site_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("datatalksclub.github.io")
 }
 
+#[test]
+fn kramdown_header_links_are_opt_in_and_only_for_markdown_headings() {
+    for (config, enabled) in [
+        ("kramdown: { header_links: true }", true),
+        ("kramdown: { header_links: false }", false),
+        ("title: Defaults", false),
+        (
+            "markdown: CommonMarkGhPages\nkramdown: { header_links: true }",
+            false,
+        ),
+    ] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("_config.yml"), config).unwrap();
+        fs::write(
+            src.path().join("index.md"),
+            r##"---
+---
+Heading
+===
+
+## Heading
+
+## [Docs](/guide)
+
+## [Self](#self)
+
+<h2 id="raw">Raw</h2>
+
+<h2 id="manual"><a href="#manual">Manual</a></h2>
+
+```
+# Example
+<h2 id="sample">Sample</h2>
+```
+"##,
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rustkyll"))
+            .args(["build", "--source"])
+            .arg(src.path())
+            .arg("--destination")
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let html = fs::read_to_string(dest.path().join("index.html")).unwrap();
+        if enabled {
+            assert!(
+                html.contains(r##"<h1 id="heading"><a href="#heading"></a>Heading</h1>"##),
+                "{html}"
+            );
+            assert!(html.contains(r##"<h2 id="heading-1"><a href="#heading-1"></a>Heading</h2>"##));
+            assert!(html
+                .contains(r##"<h2 id="docs"><a href="#docs"></a><a href="/guide">Docs</a></h2>"##));
+        } else {
+            assert!(
+                html.contains(r#"<h1 id="heading">Heading</h1>"#),
+                "{config}: {html}"
+            );
+            assert!(html.contains(r#"<h2 id="heading-1">Heading</h2>"#));
+            assert!(html.contains(r#"><a href="/guide">Docs</a></h2>"#));
+        }
+        assert!(html.contains(r##"><a href="#self">Self</a></h2>"##));
+        assert!(html.contains(r#"<h2 id="raw">Raw</h2>"#));
+        assert!(html.contains(r##"<h2 id="manual"><a href="#manual">Manual</a></h2>"##));
+        assert_eq!(html.matches("<a ").count(), if enabled { 6 } else { 3 });
+        assert!(html.contains("# Example"));
+        assert!(html.contains("&lt;h2"));
+    }
+}
+
 /// Run the full build pipeline programmatically, mirroring what the CLI does.
 fn run_build(source: &Path, destination: &Path) -> (usize, usize, usize, usize, Vec<String>) {
     // Load config
