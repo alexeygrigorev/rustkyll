@@ -26,6 +26,7 @@ mod normalize_whitespace;
 mod number_of_words;
 mod number_with_delimiter;
 pub(crate) mod passthrough;
+pub(crate) mod post_url;
 pub(crate) mod relative_url;
 pub(crate) mod render_mapping;
 mod sample;

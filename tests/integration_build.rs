@@ -313,6 +313,91 @@ fn test_cli_build_invalid_source_fails() {
 // ============================================================================
 
 #[test]
+fn test_post_url_uses_published_post_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("site");
+    let dest = tmp.path().join("output");
+    fs::create_dir_all(source.join("_posts/sub")).unwrap();
+    fs::create_dir_all(source.join("_layouts")).unwrap();
+    fs::create_dir_all(source.join("_includes")).unwrap();
+    let write = |path: &str, text: &str| fs::write(source.join(path), text).unwrap();
+    write(
+        "_layouts/post.html",
+        r#"<link rel="canonical" href="{{ page.url | absolute_url }}">{{ content }}"#,
+    );
+    write(
+        "_posts/2022-01-02-first.md",
+        "---\nlayout: post\npermalink: /guides/intro/\n---\nIntro",
+    );
+    // The same basename in a subdirectory must resolve independently.
+    write(
+        "_posts/sub/2022-01-02-first.html",
+        "---\npermalink: /other.html\n---\nOther",
+    );
+    write("_posts/2022-01-03-next.md", "---\ntitle: Next\n---\nNext");
+    write(
+        "_includes/nav.html",
+        r#"<a href="{% post_url /sub/2022-01-02-first %}">Other</a>"#,
+    );
+    write(
+        "index.md",
+        r#"---
+title: Home
+---
+[Intro]({{ site.baseurl }}{% post_url 2022-01-02-first %})
+[Next]({% post_url 2022-01-03-next %})
+[Ordinary](/unchanged/)
+
+{% include nav.html %}
+"#,
+    );
+
+    for (config, next_url) in [
+        ("", "/2022/01/03/next.html"),
+        ("permalink: pretty", "/2022/01/03/next/"),
+        ("permalink: /blog/:title.html", "/blog/next.html"),
+    ] {
+        write(
+            "_config.yml",
+            &format!("url: https://example.org\nbaseurl: /docs\n{config}\n"),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_rustkyll"))
+            .arg("build")
+            .arg("--source")
+            .arg(&source)
+            .arg("--destination")
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let post = fs::read_to_string(dest.join("guides/intro/index.html")).unwrap();
+        assert!(
+            post.contains(r#"rel="canonical" href="https://example.org/docs/guides/intro/""#),
+            "{post}"
+        );
+        assert!(dest.join("other.html").is_file());
+        assert!(generator::url_to_output_path(&dest, next_url).is_file());
+        let index = fs::read_to_string(dest.join("index.html")).unwrap();
+        for href in [
+            "/docs/guides/intro/",
+            "/other.html",
+            next_url,
+            "/unchanged/",
+        ] {
+            assert!(
+                index.contains(&format!(r#"href="{href}""#)),
+                "expected {href} in {index}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_build_minimal_synthetic_site() {
     if !site_dir().exists() {
         return;
